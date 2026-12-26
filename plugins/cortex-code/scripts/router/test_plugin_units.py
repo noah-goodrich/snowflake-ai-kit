@@ -1051,7 +1051,7 @@ def test_codex_plugin_manifest():
         results.append(expect("codex_manifest: name matches Claude plugin",
                               data["name"], claude_data["name"]))
 
-    # Version must match across the three manifests and both router skills
+    # Version must match across the three manifests and the router skill
     claude_manifest_path = plugin_root / ".claude-plugin" / "plugin.json"
     devin_manifest_path = plugin_root / ".devin-plugin" / "plugin.json"
     versions = {}
@@ -1060,14 +1060,13 @@ def test_codex_plugin_manifest():
     versions["codex-plugin"] = data["version"]
     if devin_manifest_path.exists():
         versions["devin-plugin"] = json.loads(devin_manifest_path.read_text())["version"]
-    for label, skill_name in (("SKILL.md", "cortex-router"), ("fork SKILL.md", "cortex-router-fork")):
-        skill_md_path = plugin_root / "skills" / skill_name / "SKILL.md"
-        if skill_md_path.exists():
-            for line in skill_md_path.read_text().splitlines():
-                stripped = line.strip()
-                if stripped.startswith("version:"):
-                    versions[label] = stripped.split(":", 1)[1].strip()
-                    break
+    skill_md_path = plugin_root / "skills" / "cortex-router" / "SKILL.md"
+    if skill_md_path.exists():
+        for line in skill_md_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("version:"):
+                versions["SKILL.md"] = stripped.split(":", 1)[1].strip()
+                break
     unique_versions = set(versions.values())
     results.append(expect(
         f"version_sync: all {len(versions)} locations match ({versions})",
@@ -1076,10 +1075,10 @@ def test_codex_plugin_manifest():
     return results
 
 
-# ── Claude Code router fork skill ─────────────────────────────────
+# ── Claude Code router agent ──────────────────────────────────────
 
 def _frontmatter_fields(text):
-    """Top-level `key: value` pairs of a SKILL.md frontmatter, without PyYAML."""
+    """Top-level `key: value` pairs of a Markdown frontmatter, without PyYAML."""
     lines = text.splitlines()
     fields = {}
     if not lines or lines[0].strip() != "---":
@@ -1094,34 +1093,45 @@ def _frontmatter_fields(text):
     return fields
 
 
-def test_router_fork_skill():
-    """cortex-router-fork frontmatter, script references and per-host instructions."""
+def test_router_agent():
+    """cortex-router-agent frontmatter, script references, model option and per-host instructions."""
     results = []
-    skills = Path(__file__).parent.parent.parent / "skills"
-    fork_path = skills / "cortex-router-fork" / "SKILL.md"
-    router_path = skills / "cortex-router" / "SKILL.md"
-    results.append(expect("router_fork: fork SKILL.md exists", fork_path.exists(), True))
-    results.append(expect("router_fork: router SKILL.md exists", router_path.exists(), True))
-    if not (fork_path.exists() and router_path.exists()):
+    plugin_root = Path(__file__).parent.parent.parent
+    agent_path = plugin_root / "agents" / "cortex-router-agent.md"
+    router_path = plugin_root / "skills" / "cortex-router" / "SKILL.md"
+    results.append(expect("router_agent: agent file exists", agent_path.exists(), True))
+    results.append(expect("router_agent: router SKILL.md exists", router_path.exists(), True))
+    if not (agent_path.exists() and router_path.exists()):
         return results
 
-    fork_text = fork_path.read_text()
-    fields = _frontmatter_fields(fork_text)
-    for key, want in (("context", "fork"), ("model", "haiku"), ("effort", "low"),
-                      ("user-invocable", "false")):
-        results.append(expect(f"router_fork: frontmatter {key}: {want}", fields.get(key), want))
+    agent_text = agent_path.read_text(encoding="utf-8")
+    fields = _frontmatter_fields(agent_text)
+    for key, want in (("name", "cortex-router-agent"), ("tools", "Bash"), ("effort", "low")):
+        results.append(expect(f"router_agent: frontmatter {key}: {want}", fields.get(key), want))
+    # A fixed model breaks users whose provider doesn't serve it, so the session's model is the default.
+    results.append(expect("router_agent: no fixed model", fields.get("model"), None))
+    # Agents get the request as their prompt; $ARGUMENTS is only filled in for skills.
+    results.append(expect("router_agent: no $ARGUMENTS", "$ARGUMENTS" in agent_text, False))
 
-    # Both router skills must drive the same two scripts, so they can't drift apart.
-    for label, text in (("cortex-router-fork", fork_text), ("cortex-router", router_path.read_text())):
+    # The agent and the shared skill must drive the same two scripts, so they can't drift apart.
+    for label, text in (("cortex-router-agent", agent_text),
+                        ("cortex-router", router_path.read_text(encoding="utf-8"))):
         for script in ("route_request.py", "execute_cortex.py"):
-            results.append(expect(f"router_fork: {label} mentions {script}", script in text, True))
+            results.append(expect(f"router_agent: {label} mentions {script}", script in text, True))
+
+    manifest = json.loads((plugin_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    option = manifest.get("userConfig", {}).get("router_model", {})
+    results.append(expect("router_agent: router_model is a string option", option.get("type"), "string"))
+    results.append(expect("router_agent: router_model defaults to inherit", option.get("default"), "inherit"))
+    # `options` would stop the plugin loading on Claude Code before 2.1.271.
+    results.append(expect("router_agent: router_model has no fixed picker", "options" in option, False))
 
     import hosts
     for name, want in (("claude_code", True), ("codex", False), ("devin_cli", False)):
         text = hosts.by_name(name).routing_instruction("/tmp/plugin")
         verb = "names" if want else "omits"
-        results.append(expect(f"router_fork: {name} instruction {verb} cortex-router-fork",
-                              "cortex-router-fork" in text, want))
+        results.append(expect(f"router_agent: {name} instruction {verb} cortex-router-agent",
+                              "cortex-router-agent" in text, want))
 
     return results
 
@@ -1202,8 +1212,8 @@ def test_codex_hook_input_format():
                            "prompt": "show me my snowflake tables"})
     parsed = json.loads(out) if out else {}
     ctx = parsed.get("hookSpecificOutput", {}).get("additionalContext", "")
-    results.append(expect("claude_code_hook_input: routes to cortex-router skill",
-                          "cortex-router" in ctx and "skill" in ctx.lower(), True))
+    results.append(expect("claude_code_hook_input: routes to the router agent",
+                          "cortex-router-agent" in ctx, True))
 
     # Codex format: bare {"prompt": ...} with PLUGIN_ROOT env var set and no Claude Code signals
     import os as _os
@@ -1307,7 +1317,7 @@ def test_host_detection_edge_cases():
     parsed = json.loads(out) if out else {}
     ctx = parsed.get("hookSpecificOutput", {}).get("additionalContext", "")
     results.append(expect("host_detect: ambiguous caller defaults to Claude Code (fail-safe)",
-                          "cortex-router" in ctx and "skill" in ctx.lower(), True))
+                          "cortex-router-agent" in ctx, True))
 
     # --- Test 2: Both signals (PLUGIN_ROOT + CLAUDECODE) → Claude Code wins
     saved = _save_env()
@@ -1322,7 +1332,7 @@ def test_host_detection_edge_cases():
     parsed = json.loads(out) if out else {}
     ctx = parsed.get("hookSpecificOutput", {}).get("additionalContext", "")
     results.append(expect("host_detect: CLAUDECODE takes precedence over PLUGIN_ROOT",
-                          "cortex-router" in ctx and "skill" in ctx.lower(), True))
+                          "cortex-router-agent" in ctx, True))
 
     # --- Test 3: CLAUDECODE env only (bare {prompt}, no hook_event_name) → Claude Code
     saved = _save_env()
@@ -1338,7 +1348,7 @@ def test_host_detection_edge_cases():
     parsed = json.loads(out) if out else {}
     ctx = parsed.get("hookSpecificOutput", {}).get("additionalContext", "")
     results.append(expect("host_detect: CLAUDECODE env alone routes to Claude Code path",
-                          "cortex-router" in ctx and "skill" in ctx.lower(), True))
+                          "cortex-router-agent" in ctx, True))
 
     # --- Test 4: execute_cortex.py entrypoint detection (CLAUDECODE + PLUGIN_ROOT)
     saved = _save_env()
@@ -1668,7 +1678,7 @@ def run_tests():
     all_results.extend(test_model_effort_and_ro_default())
     all_results.extend(test_codex_plugin_manifest())
     all_results.extend(test_codex_marketplace_json())
-    all_results.extend(test_router_fork_skill())
+    all_results.extend(test_router_agent())
     all_results.extend(test_codex_hook_input_format())
     all_results.extend(test_host_detection_edge_cases())
     all_results.extend(test_codex_skill_namespace_consistency())

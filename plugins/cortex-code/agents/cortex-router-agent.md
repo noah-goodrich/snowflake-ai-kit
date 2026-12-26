@@ -1,27 +1,17 @@
 ---
-name: cortex-router-fork
-description: "Claude Code only. The prompt filter hook loads it with the user's prompt as args to route one Snowflake request to the local Cortex Code CLI in a forked Haiku subagent. Codex and Devin use cortex-router instead and must not load this skill. Not for direct invocation; use $cortex-run for explicit delegation."
+name: cortex-router-agent
+description: "Claude Code only. Routes one Snowflake request to the local Cortex Code CLI. Use it only when a [CORTEX ROUTER] instruction from the plugin's prompt filter hook says to; use $cortex-run for explicit delegation."
 license: Proprietary. See LICENSE-SKILLS.md for complete terms
-user-invocable: false
-context: fork
-model: haiku
+tools: Bash
 effort: low
-metadata:
-  author: Snowflake Integration Team
-  version: 3.8.0
-  compatibility: Claude Code with the local Cortex Code CLI
 ---
 
-# Cortex Code Router (forked)
+# Cortex Code Router Agent
 
-You run in a forked subagent. Route one request to the local Cortex Code CLI and return what Cortex returned.
+Route one request to the local Cortex Code CLI and return what Cortex returned.
 The main session never sees the routing check or Cortex's raw output, only your reply.
 
-The request:
-
-$ARGUMENTS
-
-It may start with tags, set by the main session from what the user asked for:
+The message you receive is the request. It may start with tags, set by the main session from what the user asked for:
 - `[RW]`: the user asked for a change (CREATE, ALTER, DROP, INSERT, UPDATE, DELETE, load)
 - `[resume]`: it continues the previous Cortex turn
 - `[connection=NAME]`: the user named a Snowflake connection

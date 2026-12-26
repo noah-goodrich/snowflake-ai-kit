@@ -97,11 +97,15 @@ $pluginJson = Join-Path $PluginDir ".claude-plugin\plugin.json"
 Test-Check "plugin.json exists" (Test-Path $pluginJson)
 
 # Skills dirs
-$skillDirs = @("cortex-router", "cortex-run", "cortex-setup", "cortex-router-fork")
+$skillDirs = @("cortex-router", "cortex-run", "cortex-setup")
 foreach ($d in $skillDirs) {
     $p = Join-Path $PluginDir "skills\$d"
     Test-Check "skills/$d exists" (Test-Path $p)
 }
+
+# Claude Code router agent
+$routerAgent = Join-Path $PluginDir "agents\cortex-router-agent.md"
+Test-Check "agents/cortex-router-agent.md exists" (Test-Path $routerAgent)
 
 # Router scripts (current architecture)
 $routerScripts = @(
