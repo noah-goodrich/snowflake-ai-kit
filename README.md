@@ -80,8 +80,8 @@ Full steps: [Devin plugin README](plugins/snowflake-mcp-devin/README.md).
 Ask naturally — the plugin handles routing:
 
 - "Show me my Snowflake warehouses"
-- "What databases do I have access to?"
-- "List all tables in my current schema"
+- "What Snowflake databases do I have access to?"
+- "List all tables in my current Snowflake schema"
 - "Create a dynamic table that refreshes hourly"
 
 Non-Snowflake prompts ("fix the bug in auth.py", "write a unit test") stay in your current agent.
@@ -186,6 +186,7 @@ Skills are organized by source:
 |---|---|
 | `cortex: command not found` | Re-run `bash install.sh` or install from [Cortex Code CLI docs](https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-cli). |
 | `snow: command not found` | Ensure `~/.local/bin` is in `$PATH`. Open a new terminal. |
+| `externally-managed-environment` | Your Python doesn't allow `pip install`. Install [pipx](https://pipx.pypa.io) or [Homebrew](https://brew.sh), then re-run `bash install.sh`. |
 | Connection errors | Run `snow connection add`. Docs: [Specify credentials](https://docs.snowflake.com/en/developer-guide/snowflake-cli/connecting/specify-credentials) |
 | Plugin not routing | Verify plugin is enabled in your agent's settings. |
 | Devin CLI answers Snowflake prompts without Cortex Code | Run `devin plugins list`: `snowflake-cortex-code` must be installed, and the `snowflake` Managed MCP plugin removed (`devin plugins remove snowflake`). |

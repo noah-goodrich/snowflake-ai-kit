@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -34,12 +35,32 @@ fi
 exit 0
 """
 
+# `codex plugin list` also prints rows for plugins that aren't installed. Tests put this
+# plugin's row in $HOME/codex.row; the other rows must never count as this plugin.
+CODEX_STUB = """#!/bin/sh
+case "$1 $2" in
+  "plugin marketplace") echo "snowflake-ai-kit" ;;
+  "plugin list")
+    echo "snowflake-cortex-code@other-kit  installed, enabled  1.0.0  /path"
+    echo "other-snowflake-cortex-code@snowflake-ai-kit  installed, enabled  1.0.0  /path"
+    cat "$HOME/codex.row" ;;
+  "plugin add")
+    echo "$3" >> "$HOME/codex.log"
+    echo "$3  installed, enabled  3.7.2  /path" > "$HOME/codex.row" ;;
+esac
+"""
+
 # Lays down a fake AIM plugin whose dependency installers record that they ran.
 MAKE_AIM = """#!/bin/sh
 d="$HOME/.snowflake/cortex/plugins/snowflake-migration/hooks"
 mkdir -p "$d"
 printf '#!/bin/sh\\necho deps >> "$STUB_LOG"\\nexit "${STUB_DEPS_RC:-0}"\\n' > "$d/install-dependencies.sh"
 printf 'Add-Content -Path $env:STUB_LOG -Value deps\\nexit [int]$env:STUB_DEPS_RC\\n' > "$d/install-dependencies.ps1"
+"""
+
+# Installs the cortex stub where Cortex Code's own install script puts it.
+PUT_CORTEX_IN_LOCAL_BIN = """mkdir -p "$HOME/.local/bin"
+cp "$HOME/cortex.stub" "$HOME/.local/bin/cortex"
 """
 
 
@@ -146,6 +167,33 @@ class InstallerHarness:
         self.assertIn("Snowflake AIM plugin installed", out)
         self.assertEqual(self.aim_installs(calls), [])
 
+    def add_codex_stub(self, status):
+        stub = self.bin / "codex"
+        stub.write_text(CODEX_STUB)
+        stub.chmod(0o755)
+        (self.tmp / "codex.row").write_text(f"snowflake-cortex-code@snowflake-ai-kit  {status}\n")
+
+    def run_with_codex(self):
+        rc, out, _ = self.run_installer()
+        self.assertEqual(rc, 0, out)
+        log = self.tmp / "codex.log"
+        return out, log.read_text().splitlines() if log.exists() else []
+
+    def test_codex_plugin_listed_as_not_installed_is_added_once(self):
+        self.add_codex_stub("not installed           /path/installed")
+        out, adds = self.run_with_codex()
+        self.assertEqual(adds, ["snowflake-cortex-code@snowflake-ai-kit"], out)
+        self.assertIn("Codex plugin installed (snowflake-cortex-code)", out)
+        out, adds = self.run_with_codex()
+        self.assertEqual(len(adds), 1, out)
+        self.assertIn("Codex plugin already installed", out)
+
+    def test_disabled_codex_plugin_is_left_alone(self):
+        self.add_codex_stub("installed, disabled  3.7.2  /path")
+        out, adds = self.run_with_codex()
+        self.assertEqual(adds, [], out)
+        self.assertIn("Codex plugin already installed", out)
+
     def test_help_documents_flag(self):
         _, out, _ = self.run_installer(self.HELP)
         self.assertIn(self.FLAG, out)
@@ -156,8 +204,106 @@ class InstallerHarness:
 class InstallShTests(InstallerHarness, unittest.TestCase):
     FLAG, CHECK, HELP = "--include-aim", "--check", "--help"
 
+    def run_without_snow(self, **tools):
+        """Each tool that can install snow logs its call, then exits 1 unless given a script."""
+        (self.bin / "snow").unlink()
+        log = self.tmp / "tools.log"
+        for name in ("pipx", "pip3", "pip", "brew"):
+            stub = self.bin / name
+            stub.write_text(f'#!/bin/sh\necho "{name} $*" >> "{log}"\n{tools.get(name, "exit 1")}\n')
+            stub.chmod(0o755)
+        rc, out, _ = self.run_installer()
+        return rc, out, log.read_text().splitlines()
+
+    def test_snow_install_tries_the_next_tool_when_one_fails(self):
+        # Homebrew's pip3 refuses with "error: externally-managed-environment".
+        rc, out, tools = self.run_without_snow(brew="exit 0")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(tools, ["pipx install snowflake-cli", "pip3 install snowflake-cli",
+                                 "pip install snowflake-cli", "brew tap snowflakedb/snowflake-cli",
+                                 "brew install snowflake-cli"])
+        self.assertIn("Snowflake CLI installed via brew", out)
+        self.assertIn("All done!", out)
+
+    def test_snow_install_stops_at_the_first_tool_that_works(self):
+        rc, out, tools = self.run_without_snow(pipx="exit 0")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(tools, ["pipx install snowflake-cli"])
+
+    def test_snow_install_stops_the_installer_when_every_tool_fails(self):
+        rc, out, tools = self.run_without_snow()
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(tools, ["pipx install snowflake-cli", "pip3 install snowflake-cli",
+                                 "pip install snowflake-cli", "brew tap snowflakedb/snowflake-cli"])
+        self.assertIn("Could not install Snowflake CLI", out)
+        self.assertNotIn("All done!", out)
+
+    @unittest.skipIf(signal.getsignal(signal.SIGINT) == signal.SIG_IGN, "Ctrl-C is ignored here")
+    def test_ctrl_c_during_snow_install_does_not_try_the_next_tool(self):
+        # Like pip, the stub exits 1 on Ctrl-C instead of dying from the signal.
+        rc, out, tools = self.run_without_snow(pipx="kill -INT $PPID\nexit 1", pip3="exit 0")
+        self.assertEqual(rc, 130, out)
+        self.assertEqual(tools, ["pipx install snowflake-cli"])
+
     def command(self, *args):
         return ["bash", str(REPO_ROOT / "install.sh"), *args]
+
+    def stub_download(self, script=None, cli=CORTEX_STUB):
+        """Start without cortex. curl prints Cortex Code's install script, or fails."""
+        (self.bin / "cortex").rename(self.tmp / "cortex.stub")
+        (self.tmp / "cortex.stub").write_text(cli)
+        (self.tmp / "download.sh").write_text(script or "")
+        curl = self.bin / "curl"
+        curl.write_text('#!/bin/sh\ncat "$HOME/download.sh"\n' if script else "#!/bin/sh\nexit 6\n")
+        curl.chmod(0o755)
+
+    def test_cortex_that_is_missing_or_cannot_start_is_not_reported_as_installed(self):
+        for case, setup in (
+            ("download fails", {}),
+            # Cortex Code's script leaves a binary built for another system in place.
+            ("cannot start", {"script": PUT_CORTEX_IN_LOCAL_BIN + "exit 1\n", "cli": "#!/bin/sh\nexit 127\n"}),
+        ):
+            with self.subTest(case):
+                self.tearDown()
+                self.setUp()
+                self.stub_download(**setup)
+                rc, out, _ = self.run_installer()
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn("Could not install Cortex Code CLI", out)
+                self.assertNotIn("Cortex Code CLI installed", out)
+                self.assertNotIn("All done!", out)
+
+    def test_fresh_cortex_outside_path_installs_aim(self):
+        self.stub_download(PUT_CORTEX_IN_LOCAL_BIN)
+        # Only cortex is looked up in ~/.local/bin; other CLIs there stay undetected.
+        self.add_codex_stub("not installed")
+        (self.tmp / ".local" / "bin").mkdir(parents=True)
+        (self.bin / "codex").rename(self.tmp / ".local" / "bin" / "codex")
+        rc, out, calls = self.run_installer(self.FLAG)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.aim_installs(calls), [f"plugin install {AIM_SOURCE}"], out)
+        self.assertIn("Snowflake AIM plugin installed", out)
+        self.assertIn("Open a new terminal", out)
+        self.assertFalse((self.tmp / "codex.log").exists(), out)
+
+    def test_cortex_installed_by_a_script_that_then_fails_counts_as_installed(self):
+        # Without a terminal, Cortex Code's script fails at its PATH question, after installing.
+        self.stub_download(PUT_CORTEX_IN_LOCAL_BIN + "exit 1\n")
+        rc, out, _ = self.run_installer()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Cortex Code CLI installed", out)
+        self.assertIn("All done!", out)
+
+    def test_signal_during_cortex_install_stops_the_installer(self):
+        # macOS bash 3.2 carries on after Ctrl-C when the download's shell exits 130 itself.
+        self.stub_download(PUT_CORTEX_IN_LOCAL_BIN + 'exit "$STUB_EXIT"\n')
+        for signal_exit in (130, 143):  # SIGINT, SIGTERM
+            with self.subTest(signal_exit):
+                self.extra_env = {"STUB_EXIT": str(signal_exit)}
+                rc, out, calls = self.run_installer(self.FLAG)
+                self.assertEqual(rc, signal_exit, out)
+                self.assertEqual(calls, [], out)
+                self.assertNotIn("All done!", out)
 
 
 @unittest.skipUnless(POSIX and PWSH, "needs pwsh on macOS or Linux")

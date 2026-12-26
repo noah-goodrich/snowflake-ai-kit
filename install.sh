@@ -62,11 +62,14 @@ install_snowflake_cli() {
   msg "Installing Snowflake CLI..."
   if check_cmd pipx; then
     pipx install snowflake-cli && ok "Snowflake CLI installed via pipx" && return 0
-  elif check_cmd pip3; then
+  fi
+  if check_cmd pip3; then
     pip3 install snowflake-cli && ok "Snowflake CLI installed via pip3" && return 0
-  elif check_cmd pip; then
+  fi
+  if check_cmd pip; then
     pip install snowflake-cli && ok "Snowflake CLI installed via pip" && return 0
-  elif check_cmd brew; then
+  fi
+  if check_cmd brew; then
     brew tap snowflakedb/snowflake-cli && brew install snowflake-cli && ok "Snowflake CLI installed via brew" && return 0
   fi
   die "Could not install Snowflake CLI. See $TROUBLESHOOT"
@@ -79,8 +82,28 @@ install_cortex_code_cli() {
   fi
 
   msg "Installing Cortex Code CLI..."
-  if curl -LsS https://ai.snowflake.com/static/cc-scripts/install.sh | sh; then
+  local rc=0
+  curl -LsS https://ai.snowflake.com/static/cc-scripts/install.sh | sh || rc=$?
+  # Above 128 means a signal, such as Ctrl-C. macOS bash 3.2 would carry on.
+  if [[ $rc -gt 128 ]]; then
+    warn "Cortex Code CLI install was interrupted."
+    exit "$rc"
+  fi
+  # Other exit statuses aren't reliable: the pipe hides a failed download, and the script can fail
+  # at its PATH question after installing. Check that cortex runs instead. A function finds it
+  # for the rest of this script without changing PATH, which other CLIs are detected on.
+  local on_path=true
+  if ! check_cmd cortex && [[ -x "$HOME/.local/bin/cortex" ]]; then
+    on_path=false
+    cortex() { "$HOME/.local/bin/cortex" "$@"; }
+  fi
+  msg "Checking that Cortex Code CLI starts..."
+  if cortex --version </dev/null &>/dev/null; then
     ok "Cortex Code CLI installed"
+    if ! $on_path; then
+      warn "cortex is in ~/.local/bin, which is not on this terminal's PATH. Open a new terminal."
+      msg "  If it still isn't found, add this to your shell profile: export PATH=\"\$HOME/.local/bin:\$PATH\""
+    fi
     return 0
   fi
   die "Could not install Cortex Code CLI. See $TROUBLESHOOT"
@@ -225,7 +248,10 @@ if $CHECK_ONLY; then
 fi
 
 step "Installing core CLIs..."
+# pip exits 1 on Ctrl-C, like any other failure. Stop then instead of trying the next tool.
+trap 'exit 130' INT
 install_snowflake_cli
+trap - INT
 install_cortex_code_cli
 
 if $INCLUDE_AIM; then
@@ -256,7 +282,7 @@ if check_cmd codex; then
       && ok "Codex marketplace added (Snowflake-Labs/snowflake-ai-kit)" \
       || warn "Could not add Codex marketplace. Run: codex plugin marketplace add Snowflake-Labs/snowflake-ai-kit"
   fi
-  if codex plugin list 2>/dev/null | grep -q "snowflake-cortex-code.*installed"; then
+  if codex plugin list 2>/dev/null | grep -Eq '^[[:space:]]*snowflake-cortex-code@snowflake-ai-kit[[:space:]]+installed([,[:space:]]|$)'; then
     ok "Codex plugin already installed"
   else
     codex plugin add snowflake-cortex-code@snowflake-ai-kit 2>/dev/null \
